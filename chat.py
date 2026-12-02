@@ -844,6 +844,10 @@ def mount_keyboard_typing_listener() -> None:
                 const buttons = parentDoc.querySelectorAll("button");
                 for (let i = 0; i < buttons.length; i++) {
                     if ((buttons[i].innerText || "").trim() === label) {
+                        const row = buttons[i].closest('[data-testid="stHorizontalBlock"]');
+                        if (row) {
+                            row.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;margin:0;padding:0;";
+                        }
                         return buttons[i];
                     }
                 }
@@ -899,8 +903,14 @@ def mount_keyboard_typing_listener() -> None:
             }
 
             bindChatInput();
+            findButton("__typing_ping__");
+            findButton("__typing_stop__");
             if (!win.__phillzTypingObserver) {
-                win.__phillzTypingObserver = new MutationObserver(bindChatInput);
+                win.__phillzTypingObserver = new MutationObserver(function () {
+                    bindChatInput();
+                    findButton("__typing_ping__");
+                    findButton("__typing_stop__");
+                });
                 win.__phillzTypingObserver.observe(parentDoc.body, {
                     childList: true,
                     subtree: true
@@ -1478,8 +1488,10 @@ st.markdown(
         text-align: right !important;
     }
 
-    [data-testid="stVerticalBlock"]:has(.ph-hidden-typing-bridge),
-    [data-testid="stLayoutWrapper"]:has(.ph-hidden-typing-bridge),
+    [data-testid="stElementContainer"]:has(.ph-hidden-typing-bridge),
+    [data-testid="element-container"]:has(.ph-hidden-typing-bridge),
+    .st-key-ph_typing_ping,
+    .st-key-ph_typing_stop,
     [data-testid="stIFrame"]:has(iframe[height="0"]) {
         position: fixed !important;
         left: -9999px !important;
@@ -1736,21 +1748,20 @@ def _render_chat_feed() -> None:
 if hasattr(st, "fragment"):
     @st.fragment(run_every="1.5s")
     def render_live_chat_feed() -> None:
-        with st.container():
-            st.markdown('<span class="ph-hidden-typing-bridge"></span>', unsafe_allow_html=True)
-            c_ping, c_stop = st.columns(2)
-            with c_ping:
-                if st.button("__typing_ping__", key="ph_typing_ping"):
-                    store.set_typing(
-                        st.session_state.room,
-                        st.session_state.username,
-                        action="typing",
-                        color=get_user_style(st.session_state.username)[0],
-                        ttl_seconds=5.5,
-                    )
-            with c_stop:
-                if st.button("__typing_stop__", key="ph_typing_stop"):
-                    store.clear_typing(st.session_state.room, st.session_state.username)
+        st.markdown('<span class="ph-hidden-typing-bridge"></span>', unsafe_allow_html=True)
+        c_ping, c_stop = st.columns(2)
+        with c_ping:
+            if st.button("__typing_ping__", key="ph_typing_ping"):
+                store.set_typing(
+                    st.session_state.room,
+                    st.session_state.username,
+                    action="typing",
+                    color=get_user_style(st.session_state.username)[0],
+                    ttl_seconds=5.5,
+                )
+        with c_stop:
+            if st.button("__typing_stop__", key="ph_typing_stop"):
+                store.clear_typing(st.session_state.room, st.session_state.username)
         _render_chat_feed()
 
     render_live_chat_feed()
