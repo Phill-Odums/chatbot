@@ -21,6 +21,11 @@ from google.genai.errors import APIError
 from streamlit.errors import StreamlitSecretNotFoundError
 
 MODEL_NAME = "gemini-3.1-flash-lite"
+CHAT_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
 IMAGE_MODELS = [
     "gemini-2.5-flash-image",
     "gemini-3.1-flash-image",
@@ -44,6 +49,7 @@ AUDIO_VOICES = [
     "Orus",
     "Fenrir",
     "Charon",
+    "Nigeria",
 ]
 AI_NAME = "PHILLZ AI"
 AI_COLOR = "#f4c494"
@@ -427,6 +433,30 @@ def prepare_gemini_turn_payload(messages: list[dict], store: GroupChatStore) -> 
 
 
 def init_chat_session(client, history: list, room: str, tools: list | None = None):
+def _is_transient_api_error(exc: Exception) -> bool:
+    """Return True for temporary overload / rate-limit errors worth retrying or falling back."""
+    code = getattr(exc, "code", None)
+    if code in {429, 500, 503, 504}:
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("503", "429", "unavailable", "high demand", "overloaded", "resource_exhausted")
+    )
+
+
+def _candidate_models(preferred: str, pool: list[str]) -> list[str]:
+    """Return preferred model first followed by unique fallbacks."""
+    return [preferred] + [m for m in pool if m != preferred]
+
+
+def init_chat_session(
+    client,
+    history: list,
+    room: str,
+    tools: list | None = None,
+    model_name: str = MODEL_NAME,
+):
     """Create a Gemini chat session aware of all group chat participants and media tools."""
     config_kwargs = {
         "system_instruction": (
@@ -448,6 +478,7 @@ def init_chat_session(client, history: list, room: str, tools: list | None = Non
     config = types.GenerateContentConfig(**config_kwargs)
     return client.chats.create(
         model=MODEL_NAME,
+        model=model_name,
         config=config,
         history=history,
     )
@@ -518,6 +549,33 @@ def generate_image_attachment(
             response_modalities=["IMAGE", "TEXT"],
         ),
     )
+    response = None
+    last_exc = None
+    for candidate_model in _candidate_models(model_name, IMAGE_MODELS):
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE", "TEXT"],
+                    ),
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if _is_transient_api_error(exc):
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    break
+                raise
+        if response is not None:
+            break
+
+    if response is None and last_exc is not None:
+        raise last_exc
 
     image_data = None
     image_mime = ""
@@ -589,10 +647,45 @@ def generate_audio_attachment(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
                         voice_name=voice_name,
                     )
+    response = None
+    last_exc = None
+    used_model = model_name
+    for candidate_model in _candidate_models(model_name, AUDIO_MODELS):
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=spoken,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                    voice_name=voice_name,
+                                )
+                            )
+                        ),
+                    ),
                 )
             ),
         ),
     )
+                used_model = candidate_model
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if _is_transient_api_error(exc):
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    break
+                raise
+        if response is not None:
+            break
+
+    if response is None and last_exc is not None:
+        raise last_exc
 
     audio_data = None
     audio_mime = ""
@@ -611,6 +704,7 @@ def generate_audio_attachment(
 
     if not audio_data:
         raise RuntimeError(f"No audio was returned by {model_name} (finish_reason={finish_reason}).")
+        raise RuntimeError(f"No audio was returned by {used_model} (finish_reason={finish_reason}).")
 
     if isinstance(audio_data, str):
         audio_data = base64.b64decode(audio_data)
@@ -1643,6 +1737,9 @@ if "room" not in st.session_state:
 if "ai_mode" not in st.session_state:
     st.session_state.ai_mode = "Every message"
 
+if "chat_model" not in st.session_state:
+    st.session_state.chat_model = CHAT_MODELS[0]
+
 if "image_model" not in st.session_state:
     st.session_state.image_model = IMAGE_MODELS[0]
 
@@ -1772,6 +1869,13 @@ with st.sidebar:
         "When should Cupid reply?",
         options=["Every message", "Only when @ai is mentioned"],
         index=0 if st.session_state.ai_mode == "Every message" else 1,
+    )
+    st.session_state.chat_model = st.selectbox(
+        "Chat model (auto-fallback on 503)",
+        options=CHAT_MODELS,
+        index=CHAT_MODELS.index(st.session_state.chat_model)
+        if st.session_state.chat_model in CHAT_MODELS
+        else 0,
     )
 
     st.divider()
@@ -2241,6 +2345,52 @@ if prompt:
                 tool_errors=tool_errors,
             )
             chat = init_chat_session(st.session_state.client, history, room, tools=media_tools)
+            models_to_try = _candidate_models(st.session_state.chat_model, CHAT_MODELS)
+            stream_succeeded = False
+            last_api_error = None
+            for model_idx, candidate_chat_model in enumerate(models_to_try):
+                for attempt in range(2):
+                    try:
+                        chat = init_chat_session(
+                            st.session_state.client,
+                            history,
+                            room,
+                            tools=media_tools,
+                            model_name=candidate_chat_model,
+                        )
+                        for chunk in chat.send_message_stream(latest_user_parts):
+                            chunk_text = getattr(chunk, "text", None)
+                            if chunk_text:
+                                if not full_response:
+                                    status_placeholder.empty()
+                                full_response += chunk_text
+                                cleaned_preview = re.sub(r"^\s*\[PHILLZ AI\]:\s*", "", full_response)
+                                response_placeholder.markdown(cleaned_preview + "▌")
+                                store.set_typing(room, AI_NAME, action="typing", color=AI_COLOR, ttl_seconds=20.0)
+                        stream_succeeded = True
+                        break
+                    except APIError as err:
+                        last_api_error = err
+                        if (
+                            _is_transient_api_error(err)
+                            and not full_response
+                            and not generated_attachments
+                        ):
+                            if attempt == 0:
+                                status_placeholder.caption(
+                                    f"⚡ {candidate_chat_model} is busy — retrying..."
+                                )
+                                time.sleep(1.2)
+                                continue
+                            if model_idx + 1 < len(models_to_try):
+                                next_model = models_to_try[model_idx + 1]
+                                status_placeholder.caption(
+                                    f"⚡ {candidate_chat_model} is experiencing high demand — switching to {next_model}..."
+                                )
+                            break
+                        raise
+                if stream_succeeded:
+                    break
 
             for chunk in chat.send_message_stream(latest_user_parts):
                 chunk_text = getattr(chunk, "text", None)
@@ -2251,6 +2401,8 @@ if prompt:
                     cleaned_preview = re.sub(r"^\s*\[PHILLZ AI\]:\s*", "", full_response)
                     response_placeholder.markdown(cleaned_preview + "▌")
                     store.set_typing(room, AI_NAME, action="typing", color=AI_COLOR, ttl_seconds=20.0)
+            if not stream_succeeded and last_api_error is not None:
+                raise last_api_error
 
             status_placeholder.empty()
             full_response = re.sub(r"^\s*\[PHILLZ AI\]:\s*", "", full_response).strip()
