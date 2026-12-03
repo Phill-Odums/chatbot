@@ -432,7 +432,6 @@ def prepare_gemini_turn_payload(messages: list[dict], store: GroupChatStore) -> 
     return gemini_history, latest_prompt_parts
 
 
-def init_chat_session(client, history: list, room: str, tools: list | None = None):
 def _is_transient_api_error(exc: Exception) -> bool:
     """Return True for temporary overload / rate-limit errors worth retrying or falling back."""
     code = getattr(exc, "code", None)
@@ -477,7 +476,6 @@ def init_chat_session(
 
     config = types.GenerateContentConfig(**config_kwargs)
     return client.chats.create(
-        model=MODEL_NAME,
         model=model_name,
         config=config,
         history=history,
@@ -542,13 +540,6 @@ def generate_image_attachment(
     else:
         contents = prompt_text
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_modalities=["IMAGE", "TEXT"],
-        ),
-    )
     response = None
     last_exc = None
     for candidate_model in _candidate_models(model_name, IMAGE_MODELS):
@@ -637,16 +628,6 @@ def generate_audio_attachment(
     if not spoken:
         raise RuntimeError("No text provided for audio generation.")
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=spoken,
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=voice_name,
-                    )
     response = None
     last_exc = None
     used_model = model_name
@@ -667,9 +648,6 @@ def generate_audio_attachment(
                         ),
                     ),
                 )
-            ),
-        ),
-    )
                 used_model = candidate_model
                 last_exc = None
                 break
@@ -703,7 +681,6 @@ def generate_audio_attachment(
             break
 
     if not audio_data:
-        raise RuntimeError(f"No audio was returned by {model_name} (finish_reason={finish_reason}).")
         raise RuntimeError(f"No audio was returned by {used_model} (finish_reason={finish_reason}).")
 
     if isinstance(audio_data, str):
@@ -2344,7 +2321,6 @@ if prompt:
                 status_placeholder=status_placeholder,
                 tool_errors=tool_errors,
             )
-            chat = init_chat_session(st.session_state.client, history, room, tools=media_tools)
             models_to_try = _candidate_models(st.session_state.chat_model, CHAT_MODELS)
             stream_succeeded = False
             last_api_error = None
@@ -2392,15 +2368,6 @@ if prompt:
                 if stream_succeeded:
                     break
 
-            for chunk in chat.send_message_stream(latest_user_parts):
-                chunk_text = getattr(chunk, "text", None)
-                if chunk_text:
-                    if not full_response:
-                        status_placeholder.empty()
-                    full_response += chunk_text
-                    cleaned_preview = re.sub(r"^\s*\[PHILLZ AI\]:\s*", "", full_response)
-                    response_placeholder.markdown(cleaned_preview + "▌")
-                    store.set_typing(room, AI_NAME, action="typing", color=AI_COLOR, ttl_seconds=20.0)
             if not stream_succeeded and last_api_error is not None:
                 raise last_api_error
 
