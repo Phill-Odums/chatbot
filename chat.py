@@ -587,7 +587,6 @@ def generate_image_attachment(
         raise RuntimeError("No image was returned by the model.")
 
     if isinstance(image_data, str):
-        import base64
         image_data = base64.b64decode(image_data)
 
     ext_map = {
@@ -628,6 +627,11 @@ def generate_audio_attachment(
     if not spoken:
         raise RuntimeError("No text provided for audio generation.")
 
+    resolved_voice = voice_name
+    if voice_name == "Nigeria":
+        resolved_voice = "Kore"
+        spoken = f"Speak with a warm Nigerian English accent: {spoken}"
+
     response = None
     last_exc = None
     used_model = model_name
@@ -642,7 +646,7 @@ def generate_audio_attachment(
                         speech_config=types.SpeechConfig(
                             voice_config=types.VoiceConfig(
                                 prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                    voice_name=voice_name,
+                                    voice_name=resolved_voice,
                                 )
                             )
                         ),
@@ -1124,72 +1128,83 @@ def _render_media_frame(badge_text: str, render_fn) -> None:
         render_fn()
 
 
+def _render_single_attachment(
+    att: dict,
+    idx: int,
+    msg_id: str,
+    store: GroupChatStore,
+    key_prefix: str,
+) -> None:
+    att_id = att.get("id", str(idx))
+    name = att.get("name", "attachment")
+    mime_type = (att.get("mime_type") or "").lower()
+    is_generated = bool(att.get("generated"))
+    raw_bytes = store.get_file_bytes(att_id, att.get("stored_name"))
+
+    if not raw_bytes:
+        st.caption(f"📎 {name} *(expired after restart)*")
+        return
+
+    size_label = _format_file_size(att.get("size", len(raw_bytes)))
+    dl_key = f"{key_prefix}_{msg_id}_{att_id}_{idx}_dl"
+
+    if mime_type.startswith("image/"):
+        badge = "🎨 AI Creation" if is_generated else "🖼️ Shared Photo"
+
+        def _draw_image():
+            st.image(raw_bytes, caption=None if is_generated else name)
+            if is_generated:
+                st.download_button(
+                    label=f"⬇️ Save image ({size_label})",
+                    data=raw_bytes,
+                    file_name=name,
+                    mime=mime_type or "image/png",
+                    key=dl_key,
+                )
+
+        _render_media_frame(badge, _draw_image)
+    elif mime_type.startswith("audio/"):
+        badge = "🎙️ AI Voice Note" if is_generated else "🎵 Shared Audio"
+
+        def _draw_audio():
+            st.audio(raw_bytes, format=mime_type or "audio/wav")
+            st.download_button(
+                label=f"⬇️ Save {name} ({size_label})",
+                data=raw_bytes,
+                file_name=name,
+                mime=mime_type or "audio/wav",
+                key=dl_key,
+            )
+
+        _render_media_frame(badge, _draw_audio)
+    elif mime_type.startswith("video/"):
+        badge = "🎬 AI Video" if is_generated else "🎥 Shared Video"
+
+        def _draw_video():
+            st.video(raw_bytes)
+            st.download_button(
+                label=f"⬇️ Save {name} ({size_label})",
+                data=raw_bytes,
+                file_name=name,
+                mime=mime_type or "video/mp4",
+                key=dl_key,
+            )
+
+        _render_media_frame(badge, _draw_video)
+    else:
+        st.download_button(
+            label=f"📄 {name} ({size_label})",
+            data=raw_bytes,
+            file_name=name,
+            mime=mime_type or "application/octet-stream",
+            key=f"{key_prefix}_{msg_id}_{att_id}_{idx}",
+        )
+
+
 def _render_attachments(msg: dict, store: GroupChatStore, key_prefix: str) -> None:
     msg_id = msg.get("id", "msg")
     for idx, att in enumerate(msg.get("attachments", [])):
-        att_id = att.get("id", str(idx))
-        name = att.get("name", "attachment")
-        mime_type = (att.get("mime_type") or "").lower()
-        is_generated = bool(att.get("generated"))
-        raw_bytes = store.get_file_bytes(att_id, att.get("stored_name"))
-
-        if not raw_bytes:
-            st.caption(f"📎 {name} *(expired after restart)*")
-            continue
-
-        size_label = _format_file_size(att.get("size", len(raw_bytes)))
-
-        if mime_type.startswith("image/"):
-            badge = "🎨 AI Creation" if is_generated else "🖼️ Shared Photo"
-
-            def _draw_image():
-                st.image(raw_bytes, caption=None if is_generated else name)
-                if is_generated:
-                    st.download_button(
-                        label=f"⬇️ Save image ({size_label})",
-                        data=raw_bytes,
-                        file_name=name,
-                        mime=mime_type or "image/png",
-                        key=f"{key_prefix}_{msg_id}_{att_id}_{idx}_dl",
-                    )
-
-            _render_media_frame(badge, _draw_image)
-        elif mime_type.startswith("audio/"):
-            badge = "🎙️ AI Voice Note" if is_generated else "🎵 Shared Audio"
-
-            def _draw_audio():
-                st.audio(raw_bytes, format=mime_type or "audio/wav")
-                st.download_button(
-                    label=f"⬇️ Save {name} ({size_label})",
-                    data=raw_bytes,
-                    file_name=name,
-                    mime=mime_type or "audio/wav",
-                    key=f"{key_prefix}_{msg_id}_{att_id}_{idx}_dl",
-                )
-
-            _render_media_frame(badge, _draw_audio)
-        elif mime_type.startswith("video/"):
-            badge = "🎬 AI Video" if is_generated else "🎥 Shared Video"
-
-            def _draw_video():
-                st.video(raw_bytes)
-                st.download_button(
-                    label=f"⬇️ Save {name} ({size_label})",
-                    data=raw_bytes,
-                    file_name=name,
-                    mime=mime_type or "video/mp4",
-                    key=f"{key_prefix}_{msg_id}_{att_id}_{idx}_dl",
-                )
-
-            _render_media_frame(badge, _draw_video)
-        else:
-            st.download_button(
-                label=f"📄 {name} ({size_label})",
-                data=raw_bytes,
-                file_name=name,
-                mime=mime_type or "application/octet-stream",
-                key=f"{key_prefix}_{msg_id}_{att_id}_{idx}",
-            )
+        _render_single_attachment(att, idx, msg_id, store, key_prefix)
 
 
 def render_message(
@@ -2179,10 +2194,6 @@ if prompt:
         st.stop()
 
     if video_prompt is not None:
-        first_image = next(
-            (a for a in attachments if (a.get("mime_type") or "").startswith("image/")),
-            None,
-        )
         effective_video_prompt = video_prompt or (
             "Smooth cinematic motion bringing this image to life." if first_image else ""
         )
@@ -2218,21 +2229,13 @@ if prompt:
                     if st.session_state.client is None:
                         st.session_state.client = genai.Client(api_key=api_key)
 
-                    ref_image = None
-                    if first_image is not None:
-                        img_bytes = store.get_file_bytes(
-                            first_image["id"], first_image.get("stored_name")
-                        )
-                        if img_bytes:
-                            ref_image = (img_bytes, first_image["mime_type"])
-
                     video_att = generate_video_attachment(
                         client=st.session_state.client,
                         prompt_text=effective_video_prompt,
                         model_name=st.session_state.video_model,
                         aspect_ratio=st.session_state.video_aspect_ratio,
                         store=store,
-                        reference_image=ref_image,
+                        reference_image=attached_ref_image,
                         status_container=status,
                         heartbeat_fn=lambda: store.set_typing(
                             room, AI_NAME, action="creating a video", color=AI_COLOR, ttl_seconds=35.0
