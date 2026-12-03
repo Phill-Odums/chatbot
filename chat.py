@@ -1,3 +1,4 @@
+import base64
 import html
 import inspect
 import io
@@ -557,6 +558,15 @@ def generate_image_attachment(
     return att
 
 
+def _clean_text_for_tts(text: str) -> str:
+    """Strip Markdown syntax so TTS reads replies naturally."""
+    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"[*_~#>]+", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def generate_audio_attachment(
     client,
     text_prompt: str,
@@ -565,9 +575,13 @@ def generate_audio_attachment(
     store: GroupChatStore,
 ) -> dict:
     """Generate speech audio via Gemini TTS and store it in GroupChatStore."""
+    spoken = text_prompt.strip()
+    if not spoken:
+        raise RuntimeError("No text provided for audio generation.")
+
     response = client.models.generate_content(
         model=model_name,
-        contents=text_prompt,
+        contents=spoken,
         config=types.GenerateContentConfig(
             response_modalities=["AUDIO"],
             speech_config=types.SpeechConfig(
@@ -582,7 +596,9 @@ def generate_audio_attachment(
 
     audio_data = None
     audio_mime = ""
+    finish_reason = None
     for candidate in getattr(response, "candidates", None) or []:
+        finish_reason = getattr(candidate, "finish_reason", finish_reason)
         parts = getattr(getattr(candidate, "content", None), "parts", None) or []
         for part in parts:
             inline_data = getattr(part, "inline_data", None)
@@ -594,10 +610,9 @@ def generate_audio_attachment(
             break
 
     if not audio_data:
-        raise RuntimeError("No audio was returned by the model.")
+        raise RuntimeError(f"No audio was returned by {model_name} (finish_reason={finish_reason}).")
 
     if isinstance(audio_data, str):
-        import base64
         audio_data = base64.b64decode(audio_data)
 
     if audio_data.startswith(b"RIFF") or "wav" in audio_mime:
@@ -624,6 +639,83 @@ def generate_audio_attachment(
     return att
 
 
+def _decode_video_payload(raw_data) -> bytes:
+    if isinstance(raw_data, (bytes, bytearray)):
+        return bytes(raw_data)
+    if isinstance(raw_data, str):
+        return base64.b64decode(raw_data)
+    raise RuntimeError("Unsupported video payload format.")
+
+
+def _generate_omni_video(
+    client,
+    prompt_text: str,
+    model_name: str,
+    aspect_ratio: str,
+    reference_image: tuple[bytes, str] | None = None,
+    status_container=None,
+    heartbeat_fn=None,
+) -> bytes:
+    """Generate video using Gemini Omni via the Interactions API."""
+    if not hasattr(client, "interactions"):
+        raise RuntimeError(
+            "Your installed google-genai SDK does not include client.interactions. "
+            "Redeploy or run `pip install --upgrade google-genai`."
+        )
+
+    if heartbeat_fn is not None:
+        heartbeat_fn()
+    if status_container is not None:
+        status_container.write(f"Generating video with {model_name} (Interactions API)...")
+
+    if reference_image is not None:
+        img_bytes, img_mime = reference_image
+        img_b64 = base64.b64encode(img_bytes).decode("utf-8")
+        interaction_input = [
+            {"type": "image", "data": img_b64, "mime_type": img_mime},
+            {"type": "text", "text": prompt_text},
+        ]
+    else:
+        interaction_input = prompt_text
+
+    create_kwargs = {"model": model_name, "input": interaction_input}
+    if hasattr(types, "VideoResponseFormat"):
+        create_kwargs["response_format"] = types.VideoResponseFormat(
+            aspect_ratio=aspect_ratio,
+        )
+
+    try:
+        interaction = client.interactions.create(**create_kwargs)
+    except TypeError:
+        # Fallback if SDK expects minimal kwargs without response_format
+        interaction = client.interactions.create(model=model_name, input=interaction_input)
+
+    # Poll if the interaction returned in a pending/in_progress state
+    if hasattr(client.interactions, "get"):
+        for _ in range(30):
+            status_val = str(getattr(interaction, "status", "") or "").lower()
+            if status_val not in {"in_progress", "pending", "queued", "running"}:
+                break
+            if heartbeat_fn is not None:
+                heartbeat_fn()
+            if status_container is not None:
+                status_container.write("Rendering video frames...")
+            time.sleep(6)
+            interaction = client.interactions.get(interaction.id)
+
+    output_video = getattr(interaction, "output_video", None)
+    if output_video and getattr(output_video, "data", None):
+        return _decode_video_payload(output_video.data)
+
+    for out in getattr(interaction, "outputs", None) or []:
+        out_type = str(getattr(out, "type", "") or "").lower()
+        out_mime = str(getattr(out, "mime_type", "") or "").lower()
+        if (out_type == "video" or out_mime.startswith("video/")) and getattr(out, "data", None):
+            return _decode_video_payload(out.data)
+
+    raise RuntimeError("No video output was returned by Gemini Omni.")
+
+
 def generate_video_attachment(
     client,
     prompt_text: str,
@@ -634,59 +726,70 @@ def generate_video_attachment(
     status_container=None,
     heartbeat_fn=None,
 ) -> dict:
-    """Generate a video via Gemini Veo and store it in GroupChatStore."""
-    kwargs = {
-        "model": model_name,
-        "prompt": prompt_text,
-        "config": types.GenerateVideosConfig(aspect_ratio=aspect_ratio),
-    }
-    if reference_image is not None:
-        img_bytes, img_mime = reference_image
-        kwargs["image"] = types.Image(image_bytes=img_bytes, mime_type=img_mime)
-
-    operation = client.models.generate_videos(**kwargs)
-
-    max_polls = 30
-    elapsed = 0
-    for _ in range(max_polls):
-        if getattr(operation, "done", False):
-            break
-        if heartbeat_fn is not None:
-            heartbeat_fn()
-        if status_container is not None:
-            status_container.write(f"Rendering video frames... ({elapsed}s elapsed)")
-        time.sleep(8)
-        elapsed += 8
-        operation = client.operations.get(operation)
-
-    if not getattr(operation, "done", False):
-        raise TimeoutError("Video generation timed out. Please try again.")
-
-    if getattr(operation, "error", None):
-        raise RuntimeError(str(operation.error))
-
-    generated_videos = getattr(getattr(operation, "response", None), "generated_videos", None) or []
-    if not generated_videos:
-        raise RuntimeError("No video was returned by the model.")
-
-    video_file = generated_videos[0].video
-    downloaded = client.files.download(file=video_file)
-    if isinstance(downloaded, (bytes, bytearray)):
-        video_bytes = bytes(downloaded)
+    """Generate a video via Gemini Omni (Interactions API) or Veo and store it."""
+    if model_name.startswith("gemini-omni"):
+        video_bytes = _generate_omni_video(
+            client=client,
+            prompt_text=prompt_text,
+            model_name=model_name,
+            aspect_ratio=aspect_ratio,
+            reference_image=reference_image,
+            status_container=status_container,
+            heartbeat_fn=heartbeat_fn,
+        )
     else:
-        tmp_path = os.path.join(store.upload_dir, f"tmp_{uuid.uuid4().hex}.mp4")
-        os.makedirs(store.upload_dir, exist_ok=True)
-        video_file.save(tmp_path)
-        with open(tmp_path, "rb") as f:
-            video_bytes = f.read()
-        try:
-            os.remove(tmp_path)
-        except Exception:
-            pass
+        kwargs = {
+            "model": model_name,
+            "prompt": prompt_text,
+            "config": types.GenerateVideosConfig(aspect_ratio=aspect_ratio),
+        }
+        if reference_image is not None:
+            img_bytes, img_mime = reference_image
+            kwargs["image"] = types.Image(image_bytes=img_bytes, mime_type=img_mime)
+
+        operation = client.models.generate_videos(**kwargs)
+
+        max_polls = 30
+        elapsed = 0
+        for _ in range(max_polls):
+            if getattr(operation, "done", False):
+                break
+            if heartbeat_fn is not None:
+                heartbeat_fn()
+            if status_container is not None:
+                status_container.write(f"Rendering video frames... ({elapsed}s elapsed)")
+            time.sleep(8)
+            elapsed += 8
+            operation = client.operations.get(operation)
+
+        if not getattr(operation, "done", False):
+            raise TimeoutError("Video generation timed out. Please try again.")
+
+        if getattr(operation, "error", None):
+            raise RuntimeError(str(operation.error))
+
+        generated_videos = getattr(getattr(operation, "response", None), "generated_videos", None) or []
+        if not generated_videos:
+            raise RuntimeError("No video was returned by the model.")
+
+        video_file = generated_videos[0].video
+        downloaded = client.files.download(file=video_file)
+        if isinstance(downloaded, (bytes, bytearray)):
+            video_bytes = bytes(downloaded)
+        else:
+            tmp_path = os.path.join(store.upload_dir, f"tmp_{uuid.uuid4().hex}.mp4")
+            os.makedirs(store.upload_dir, exist_ok=True)
+            video_file.save(tmp_path)
+            with open(tmp_path, "rb") as f:
+                video_bytes = f.read()
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
     att = store.save_bytes_attachment(
         raw_bytes=video_bytes,
-        file_name=f"veo_{uuid.uuid4().hex[:8]}.mp4",
+        file_name=f"video_{uuid.uuid4().hex[:8]}.mp4",
         mime_type="video/mp4",
     )
     att["generated"] = True
@@ -705,6 +808,7 @@ def build_ai_media_tools(
     generated_attachments: list,
     attached_image: tuple[bytes, str] | None = None,
     status_placeholder=None,
+    tool_errors: list | None = None,
 ) -> list:
     """Build automatic Gemini function-calling tools for image, video, and audio generation."""
 
@@ -730,6 +834,8 @@ def build_ai_media_tools(
             generated_attachments.append(att)
             return "Success: the generated image is ready and will be shown in the output frame."
         except Exception as exc:
+            if tool_errors is not None:
+                tool_errors.append(f"🎨 Image generation failed ({image_model}): {exc}")
             return f"Image generation failed: {exc}"
 
     def create_video(prompt: str, use_attached_photo: bool = False) -> str:
@@ -758,13 +864,15 @@ def build_ai_media_tools(
             generated_attachments.append(att)
             return "Success: the generated video is ready and will be shown in the output frame."
         except Exception as exc:
+            if tool_errors is not None:
+                tool_errors.append(f"🎬 Video generation failed ({video_model}): {exc}")
             return f"Video generation failed: {exc}"
 
     def create_audio(spoken_text: str) -> str:
         """Generate a spoken voice note audio clip and display it in the chat audio player.
 
         Args:
-            spoken_text: Exact words to speak aloud, optionally starting with a tone cue like 'Say warmly: ...'.
+            spoken_text: The exact script to speak aloud (for example: 'Say warmly: Goodnight my love, sweet dreams!'). Do not pass instructions like 'tell them goodnight'; write the actual spoken words.
         """
         store.set_typing(room, AI_NAME, action="recording a voice note", color=AI_COLOR, ttl_seconds=35.0)
         if status_placeholder is not None:
@@ -772,7 +880,7 @@ def build_ai_media_tools(
         try:
             att = generate_audio_attachment(
                 client=client,
-                text_prompt=spoken_text,
+                text_prompt=_clean_text_for_tts(spoken_text),
                 model_name=audio_model,
                 voice_name=audio_voice,
                 store=store,
@@ -780,6 +888,8 @@ def build_ai_media_tools(
             generated_attachments.append(att)
             return "Success: the audio voice note is ready and will be shown in the output frame."
         except Exception as exc:
+            if tool_errors is not None:
+                tool_errors.append(f"🎙️ Audio generation failed ({audio_model}): {exc}")
             return f"Audio generation failed: {exc}"
 
     return [create_image, create_video, create_audio]
@@ -1775,6 +1885,9 @@ if not api_key and st.session_state.ai_mode == "Every message":
         "(you can still switch Wingman Mode to `Only when @ai is mentioned` to chat with others)."
     )
 
+if st.session_state.get("last_media_warning"):
+    st.warning(st.session_state.pop("last_media_warning"))
+
 CHAT_INPUT_SUPPORTS_FILES = "accept_file" in inspect.signature(st.chat_input).parameters
 fallback_uploads = []
 
@@ -2104,6 +2217,7 @@ if prompt:
         response_placeholder = st.empty()
         full_response = ""
         generated_attachments = []
+        tool_errors = []
 
         store.set_typing(room, AI_NAME, action="typing", color=AI_COLOR, ttl_seconds=30.0)
         try:
@@ -2124,6 +2238,7 @@ if prompt:
                 generated_attachments=generated_attachments,
                 attached_image=attached_ref_image,
                 status_placeholder=status_placeholder,
+                tool_errors=tool_errors,
             )
             chat = init_chat_session(st.session_state.client, history, room, tools=media_tools)
 
@@ -2190,7 +2305,7 @@ if prompt:
                             )
                         )
                 except Exception as media_err:
-                    st.warning(f"Could not render {media_kind}: {media_err}")
+                    tool_errors.append(f"Could not render {media_kind}: {media_err}")
 
             if full_response:
                 response_placeholder.markdown(full_response)
@@ -2215,17 +2330,24 @@ if prompt:
                 (a.get("mime_type") or "").startswith("audio/") for a in reply_attachments
             )
             if st.session_state.auto_voice_replies and full_response and not has_audio_already:
-                try:
-                    voice_att = generate_audio_attachment(
-                        client=st.session_state.client,
-                        text_prompt=full_response[:1500],
-                        model_name=st.session_state.audio_model,
-                        voice_name=st.session_state.audio_voice,
-                        store=store,
-                    )
-                    reply_attachments.append(voice_att)
-                except Exception:
-                    pass
+                spoken_reply = _clean_text_for_tts(full_response)[:1500]
+                if spoken_reply:
+                    try:
+                        voice_att = generate_audio_attachment(
+                            client=st.session_state.client,
+                            text_prompt=spoken_reply,
+                            model_name=st.session_state.audio_model,
+                            voice_name=st.session_state.audio_voice,
+                            store=store,
+                        )
+                        reply_attachments.append(voice_att)
+                    except Exception as voice_err:
+                        tool_errors.append(
+                            f"🎙️ Voice reply failed ({st.session_state.audio_model}): {voice_err}"
+                        )
+
+            if tool_errors:
+                st.session_state.last_media_warning = " | ".join(tool_errors)
 
             store.add_message(
                 room,
