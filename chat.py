@@ -23,8 +23,8 @@ from streamlit.errors import StreamlitSecretNotFoundError
 MODEL_NAME = "gemini-3.1-flash-lite"
 CHAT_MODELS = [
     "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
 ]
 IMAGE_MODELS = [
     "gemini-2.5-flash-image",
@@ -1729,9 +1729,6 @@ if "room" not in st.session_state:
 if "ai_mode" not in st.session_state:
     st.session_state.ai_mode = "Every message"
 
-if "chat_model" not in st.session_state:
-    st.session_state.chat_model = CHAT_MODELS[0]
-
 if "image_model" not in st.session_state:
     st.session_state.image_model = IMAGE_MODELS[0]
 
@@ -1861,13 +1858,6 @@ with st.sidebar:
         "When should Cupid reply?",
         options=["Every message", "Only when @ai is mentioned"],
         index=0 if st.session_state.ai_mode == "Every message" else 1,
-    )
-    st.session_state.chat_model = st.selectbox(
-        "Chat model (auto-fallback on 503)",
-        options=CHAT_MODELS,
-        index=CHAT_MODELS.index(st.session_state.chat_model)
-        if st.session_state.chat_model in CHAT_MODELS
-        else 0,
     )
 
     st.divider()
@@ -2324,7 +2314,7 @@ if prompt:
                 status_placeholder=status_placeholder,
                 tool_errors=tool_errors,
             )
-            models_to_try = _candidate_models(st.session_state.chat_model, CHAT_MODELS)
+            models_to_try = _candidate_models(MODEL_NAME, CHAT_MODELS)
             stream_succeeded = False
             last_api_error = None
             for model_idx, candidate_chat_model in enumerate(models_to_try):
